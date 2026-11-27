@@ -17,9 +17,8 @@ if (php_sapi_name() === 'cli') {
 } elseif (!$USER->IsAdmin()) {
     LocalRedirect('/');
 }
-use Bitrix\Main\Loader;
 
-if (!Loader::includeModule('iblock')) {
+if (!CModule::IncludeModule('iblock')) {
     die('Модуль iblock не подключен');
 }
 
@@ -27,205 +26,117 @@ $iblockId = 3;
 $csvPath = __DIR__ . '/vacancy.csv';
 
 if (!file_exists($csvPath)) {
-    die('Файл vacancy.csv не найден: ' . $csvPath);
+    die('Файл vacancy.csv не найден');
 }
 
-/**
- * Нормализует строку для сравнения значений списков.
- */
-function normalizeListLabel(string $value): string
-{
-    $value = html_entity_decode($value, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-    $value = str_replace("\xC2\xA0", ' ', $value); 
-    $value = preg_replace('/\s+/u', ' ', trim($value));
-    return mb_strtolower($value, 'UTF-8');
+// Собираем ID вариантов для свойств типа "Список"
+$enums = [];
+$propRes = CIBlockPropertyEnum::GetList(['SORT' => 'ASC', 'ID' => 'ASC'], ['IBLOCK_ID' => $iblockId]);
+while ($enum = $propRes->Fetch()) {
+    $code = trim((string)$enum['PROPERTY_CODE']);
+    $val = mb_strtolower(trim((string)$enum['VALUE']), 'UTF-8');
+    if ($code !== '' && $val !== '') {
+        $enums[$code][$val] = (int)$enum['ID'];
+    }
 }
 
-/**
- * Загружает варианты свойств типа "Список" (L) для инфоблока.
- */
-function loadIblockEnumMap(int $iblockId): array
+function getEnumId(array $enums, string $code, string $value): ?int
 {
-    $map = [];
-    $rsProp = CIBlockProperty::GetList(['SORT' => 'ASC', 'ID' => 'ASC'], [
-        'IBLOCK_ID' => $iblockId,
-        'PROPERTY_TYPE' => 'L',
-    ]);
+    $key = mb_strtolower(trim($value), 'UTF-8');
+    return $key !== '' && isset($enums[$code][$key]) ? $enums[$code][$key] : null;
+}
 
-    while ($prop = $rsProp->Fetch()) {
-        $code = trim((string) $prop['CODE']);
-        if ($code === '') {
-            continue;
-        }
-        $map[$code] = [
-            'PROPERTY_ID' => (int) $prop['ID'],
-            'ITEMS' => [],
-        ];
-
-        $rsEnum = CIBlockPropertyEnum::GetList(
-            ['SORT' => 'ASC', 'VALUE' => 'ASC'],
-            ['IBLOCK_ID' => $iblockId, 'PROPERTY_ID' => $prop['ID']]
-        );
-        while ($enum = $rsEnum->Fetch()) {
-            $norm = normalizeListLabel((string) $enum['VALUE']);
-            $map[$code]['ITEMS'][$norm] = (int) $enum['ID'];
+function splitLines(string $text): array
+{
+    $text = str_replace(["\r\n", "\r", "•"], "\n", $text);
+    $items = [];
+    foreach (explode("\n", $text) as $line) {
+        $line = trim($line, " \t\n\r\0\x0B;");
+        if ($line !== '') {
+            $items[] = $line;
         }
     }
-
-    return $map;
+    return $items;
 }
 
-/**
- * Возвращает ID варианта списка или создаёт новый, если его ещё нет.
- */
-function getOrCreateEnumId(array &$enumMap, string $propCode, string $rawValue): ?int
-{
-    $cleanValue = trim(preg_replace('/\s+/u', ' ', str_replace("\xC2\xA0", ' ', html_entity_decode($rawValue, ENT_QUOTES | ENT_HTML5, 'UTF-8'))));
-    if ($cleanValue === '' || !isset($enumMap[$propCode])) {
-        return null;
-    }
-
-    $norm = normalizeListLabel($cleanValue);
-    if (isset($enumMap[$propCode]['ITEMS'][$norm])) {
-        return $enumMap[$propCode]['ITEMS'][$norm];
-    }
-
-    $enumId = (new CIBlockPropertyEnum())->Add([
-        'PROPERTY_ID' => $enumMap[$propCode]['PROPERTY_ID'],
-        'VALUE' => $cleanValue,
-        'XML_ID' => mb_strtoupper(substr(md5($propCode . '_' . $norm), 0, 12), 'UTF-8'),
-    ]);
-
-    if ($enumId) {
-        $enumMap[$propCode]['ITEMS'][$norm] = (int) $enumId;
-        return (int) $enumId;
-    }
-
-    return null;
+// Чистим инфоблок перед загрузкой, чтобы не плодить дубли при повторном запуске
+$existingRes = CIBlockElement::GetList([], ['IBLOCK_ID' => $iblockId], false, false, ['ID']);
+while ($row = $existingRes->Fetch()) {
+    CIBlockElement::Delete($row['ID']);
 }
-
-/**
- * Разбивает многострочный текст / маркированный список на массив строк.
- */
-function splitMultiValue(string $raw): array
-{
-    $raw = str_replace(["\r\n", "\r"], "\n", trim($raw));
-    if ($raw === '') {
-        return [];
-    }
-
-    if (mb_strpos($raw, '•') !== false) {
-        $parts = explode('•', $raw);
-    } else {
-        $parts = explode("\n", $raw);
-    }
-
-    $result = [];
-    foreach ($parts as $part) {
-        $item = trim($part, " \t\n\r\0\x0B;");
-        if ($item !== '') {
-            $result[] = $item;
-        }
-    }
-
-    return $result;
-}
-
-/**
- * Разбирает строку зарплаты на тип (SALARY_TYPE) и значение (SALARY_VALUE).
- */
-function parseSalary(string $rawSalary, array &$enumMap): array
-{
-    $salary = trim(preg_replace('/\s+/u', ' ', str_replace("\xC2\xA0", ' ', $rawSalary)));
-    if ($salary === '' || $salary === '-') {
-        return ['typeId' => null, 'value' => ''];
-    }
-
-    $lower = mb_strtolower($salary, 'UTF-8');
-    if (mb_strpos($lower, 'договор') !== false) {
-        return [
-            'typeId' => getOrCreateEnumId($enumMap, 'SALARY_TYPE', 'Договорная'),
-            'value' => '',
-        ];
-    }
-
-    if (preg_match('/^(от|до)\s+(.+)$/ui', $salary, $matches)) {
-        $prefix = mb_strtolower($matches[1], 'UTF-8') === 'от' ? 'ОТ' : 'ДО';
-        return [
-            'typeId' => getOrCreateEnumId($enumMap, 'SALARY_TYPE', $prefix),
-            'value' => trim($matches[2]),
-        ];
-    }
-
-    return [
-        'typeId' => getOrCreateEnumId($enumMap, 'SALARY_TYPE', '='),
-        'value' => $salary,
-    ];
-}
-
-// По желанию: очистить старые элементы инфоблока перед загрузкой
-$rsExisting = CIBlockElement::GetList([], ['IBLOCK_ID' => $iblockId], false, false, ['ID']);
-while ($existing = $rsExisting->Fetch()) {
-    CIBlockElement::Delete($existing['ID']);
-}
-
-$enumMap = loadIblockEnumMap($iblockId);
-$el = new CIBlockElement();
 
 $handle = fopen($csvPath, 'r');
-if ($handle === false) {
-    die('Не удалось открыть файл vacancy.csv');
+if (!$handle) {
+    die('Не удалось открыть vacancy.csv');
 }
 
-$rowIndex = 0;
-$addedCount = 0;
+$el = new CIBlockElement();
+$lineNum = 0;
+$added = 0;
 
 while (($data = fgetcsv($handle, 0, ',')) !== false) {
-    $rowIndex++;
-    if ($rowIndex === 1) {
+    $lineNum++;
+    if ($lineNum === 1) {
         continue; 
     }
 
-    $name = trim((string) ($data[3] ?? ''));
+    $name = trim((string)($data[3] ?? ''));
     if ($name === '') {
-        echo "Строка {$rowIndex}: пропущена (пустое название должности)<br>";
         continue;
     }
 
-    $salaryParsed = parseSalary((string) ($data[7] ?? ''), $enumMap);
+    // Разбор зарплаты простыми условиями
+    $salaryRaw = trim((string)($data[7] ?? ''));
+    $salaryTypeId = null;
+    $salaryValue = '';
+
+    if ($salaryRaw !== '' && $salaryRaw !== '-') {
+        $lowerSalary = mb_strtolower($salaryRaw, 'UTF-8');
+        if (mb_strpos($lowerSalary, 'договор') !== false) {
+            $salaryTypeId = getEnumId($enums, 'SALARY_TYPE', 'Договорная');
+        } elseif (mb_strpos($lowerSalary, 'от ') === 0) {
+            $salaryTypeId = getEnumId($enums, 'SALARY_TYPE', 'ОТ');
+            $salaryValue = trim(mb_substr($salaryRaw, 3));
+        } elseif (mb_strpos($lowerSalary, 'до ') === 0) {
+            $salaryTypeId = getEnumId($enums, 'SALARY_TYPE', 'ДО');
+            $salaryValue = trim(mb_substr($salaryRaw, 3));
+        } else {
+            $salaryTypeId = getEnumId($enums, 'SALARY_TYPE', '=');
+            $salaryValue = $salaryRaw;
+        }
+    }
 
     $props = [
-        'OFFICE' => getOrCreateEnumId($enumMap, 'OFFICE', (string) ($data[1] ?? '')),
-        'LOCATION' => getOrCreateEnumId($enumMap, 'LOCATION', (string) ($data[2] ?? '')),
-        'REQUIRE' => splitMultiValue((string) ($data[4] ?? '')),
-        'DUTY' => splitMultiValue((string) ($data[5] ?? '')),
-        'CONDITIONS' => splitMultiValue((string) ($data[6] ?? '')),
-        'SALARY_TYPE' => $salaryParsed['typeId'],
-        'SALARY_VALUE' => $salaryParsed['value'],
-        'TYPE' => getOrCreateEnumId($enumMap, 'TYPE', (string) ($data[8] ?? '')),
-        'ACTIVITY' => getOrCreateEnumId($enumMap, 'ACTIVITY', (string) ($data[9] ?? '')),
-        'SCHEDULE' => getOrCreateEnumId($enumMap, 'SCHEDULE', (string) ($data[10] ?? '')),
-        'FIELD' => getOrCreateEnumId($enumMap, 'FIELD', (string) ($data[11] ?? '')),
-        'EMAIL' => trim((string) ($data[12] ?? '')),
-        'DATE' => date('d.m.Y H:i:s'),
+        'OFFICE'       => getEnumId($enums, 'OFFICE', (string)($data[1] ?? '')),
+        'LOCATION'     => getEnumId($enums, 'LOCATION', (string)($data[2] ?? '')),
+        'REQUIRE'      => splitLines((string)($data[4] ?? '')),
+        'DUTY'         => splitLines((string)($data[5] ?? '')),
+        'CONDITIONS'   => splitLines((string)($data[6] ?? '')),
+        'SALARY_TYPE'  => $salaryTypeId,
+        'SALARY_VALUE' => $salaryValue,
+        'TYPE'         => getEnumId($enums, 'TYPE', (string)($data[8] ?? '')),
+        'ACTIVITY'     => getEnumId($enums, 'ACTIVITY', (string)($data[9] ?? '')),
+        'SCHEDULE'     => getEnumId($enums, 'SCHEDULE', (string)($data[10] ?? '')),
+        'FIELD'        => getEnumId($enums, 'FIELD', (string)($data[11] ?? '')),
+        'EMAIL'        => trim((string)($data[12] ?? '')),
+        'DATE'         => date('d.m.Y H:i:s'),
     ];
 
-    $fields = [
-        'MODIFIED_BY' => (int) $USER->GetID(),
+    $id = $el->Add([
+        'MODIFIED_BY'       => (int)$USER->GetID(),
         'IBLOCK_SECTION_ID' => false,
-        'IBLOCK_ID' => $iblockId,
-        'NAME' => $name,
-        'ACTIVE' => 'Y',
-        'PROPERTY_VALUES' => $props,
-    ];
+        'IBLOCK_ID'         => $iblockId,
+        'NAME'              => $name,
+        'ACTIVE'            => 'Y',
+        'PROPERTY_VALUES'   => $props,
+    ]);
 
-    $elementId = $el->Add($fields);
-    if ($elementId) {
-        $addedCount++;
+    if ($id) {
+        $added++;
     } else {
-        echo "Ошибка в строке {$rowIndex} ({$name}): " . $el->LAST_ERROR . "<br>";
+        echo "Ошибка в строке {$lineNum} ({$name}): {$el->LAST_ERROR}\n";
     }
 }
 
 fclose($handle);
-echo "<br>Готово. Добавлено вакансий: {$addedCount}";
+echo "Готово. Добавлено вакансий: {$added}\n";
